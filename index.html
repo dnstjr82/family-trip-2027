@@ -47,19 +47,24 @@
   </form>
 </main>
 <noscript><p class="noscript">이 보고서는 자바스크립트를 켜야 볼 수 있습니다.</p></noscript>
-<script src="vault.js"></script>
 <script>
 {
-  const SAVE = 'ftr-unlock-v1', V = window.VAULT, $ = id => document.getElementById(id);
+  let V = null;
+  const SAVE = 'ftr-unlock-v1', $ = id => document.getElementById(id);
   const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
   const toB64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
   const get = () => { try { return JSON.parse(localStorage.getItem(SAVE)); } catch (e) { return null; } };
   const put = v => { try { localStorage.setItem(SAVE, JSON.stringify(v)); } catch (e) { } };
   const forget = () => { try { localStorage.removeItem(SAVE); } catch (e) { } };
   const run = code => { const s = document.createElement('script'); s.textContent = code; document.body.appendChild(s); };
-  async function unlock(key) {
-    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(V.iv) }, key, b64(V.ct));
-    const p = JSON.parse(new TextDecoder().decode(pt));
+  // 브라우저가 저장해 둔 옛 파일을 쓰면 새 비밀번호가 거절되므로, 잠긴 파일은 항상 새로 받습니다
+  async function load() {
+    const r = await fetch('vault.js?t=' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) throw new Error('load');
+    const t = await r.text(); V = JSON.parse(t.slice(t.indexOf('=') + 1, t.lastIndexOf(';')));
+  }
+  const open = async key => JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(V.iv) }, key, b64(V.ct))));
+  function mount(p) {
     $('lock').remove();
     document.body.insertAdjacentHTML('afterbegin', p.body);
     run(p.data); run(p.script);
@@ -69,23 +74,28 @@
     $('lock').hidden = false; $('pw').focus();
     $('see').addEventListener('change', e => { $('pw').type = e.target.checked ? 'text' : 'password'; });
     $('lockForm').addEventListener('submit', async e => {
-      e.preventDefault(); const pw = $('pw').value; if (!pw) return;
+      e.preventDefault(); const pw = $('pw').value.replace(/\s/g, ''); if (!pw) return;
+      const say = t => { $('go').disabled = false; $('go').textContent = '열기'; $('err').textContent = t; };
+      if (/[^\x21-\x7e]/.test(pw)) { say('한글이 섞여 있습니다. 한/영 키를 확인하고 글자 보이기를 켜 보세요.'); return; }
       $('go').disabled = true; $('go').textContent = '여는 중…'; $('err').textContent = '';
+      try { await load(); } catch (x) { say('파일을 받지 못했습니다. 인터넷 연결을 확인하고 다시 눌러 주세요.'); return; }
+      let raw, p;
       try {
-        const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw.normalize('NFC')), 'PBKDF2', false, ['deriveBits']);
-        const raw = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: b64(V.salt), iterations: V.iter, hash: 'SHA-256' }, base, 256);
-        await unlock(await imp(raw));
-        put({ salt: V.salt, k: toB64(raw) });
-      } catch (x) {
-        $('go').disabled = false; $('go').textContent = '열기';
-        $('err').textContent = '비밀번호가 맞지 않습니다. 다시 입력해 주세요.'; $('pw').select();
-      }
+        const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveBits']);
+        raw = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: b64(V.salt), iterations: V.iter, hash: 'SHA-256' }, base, 256);
+        p = await open(await imp(raw));
+      } catch (x) { say('비밀번호가 맞지 않습니다. 대문자·소문자를 확인하고 다시 입력해 주세요.'); $('pw').select(); return; }
+      put({ salt: V.salt, k: toB64(raw) }); mount(p);
     });
   }
   (async () => {
-    if (!window.crypto?.subtle || !V) { ask(); $('err').textContent = '이 브라우저에서는 열 수 없습니다. 최신 브라우저로 열어 주세요.'; return; }
+    if (!window.crypto?.subtle) { ask(); $('err').textContent = '이 브라우저에서는 열 수 없습니다. 최신 브라우저로 열어 주세요.'; return; }
     const s = get();
-    if (s && s.salt === V.salt) { try { await unlock(await imp(b64(s.k))); return; } catch (e) { forget(); } }
+    if (s) {
+      try { await load(); } catch (e) { ask(); $('err').textContent = '파일을 받지 못했습니다. 인터넷 연결을 확인하고 새로고침해 주세요.'; return; }
+      if (s.salt === V.salt) { let p; try { p = await open(await imp(b64(s.k))); } catch (e) { } if (p) { mount(p); return; } }
+      forget();
+    }
     ask();
   })();
 }
